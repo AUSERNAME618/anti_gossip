@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -19,7 +20,7 @@ import (
 	_ "github.com/lib/pq"
 )
 
-// ساختار دریافت جزییات از Groq جهت تشخیص سکوت
+// ساختار دریافت جزییات ویس از Groq
 type GroqSegment struct {
 	ID               int     `json:"id"`
 	Text             string  `json:"text"`
@@ -33,6 +34,15 @@ type GroqVerboseResponse struct {
 	Segments []GroqSegment `json:"segments"`
 }
 
+// ساختار پاسخ مدل Vision گرواک
+type GroqVisionResponse struct {
+	Choices []struct {
+		Message struct {
+			Content string `json:"content"`
+		} `json:"message"`
+	} `json:"choices"`
+}
+
 type Member struct {
 	UserID int64
 	Name   string
@@ -41,7 +51,7 @@ type Member struct {
 var (
 	db         *sql.DB
 	bot        *tgbotapi.BotAPI
-	httpClient = &http.Client{Timeout: 60 * time.Second} // تایم‌اوت مناسب برای ویس‌های ۲ دقیقه‌ای
+	httpClient = &http.Client{Timeout: 60 * time.Second}
 )
 
 func main() {
@@ -50,10 +60,9 @@ func main() {
 	groqKey := os.Getenv("GROQ_API_KEY")
 
 	if botToken == "" || dbURL == "" || groqKey == "" {
-		log.Fatal("لطفاً مقادیر TELEGRAM_BOT_TOKEN ،DATABASE_URL و GROQ_API_KEY را تنظیم کنید.")
+		log.Fatal("لطفاً مقادیر TELEGRAM_BOT_TOKEN ،DATABASE_URL و GROQ_API_KEY را در تنظیمات وارد کنید.")
 	}
 
-	// ۱. اتصال به پایگاه داده Neon
 	var err error
 	db, err = sql.Open("postgres", dbURL)
 	if err != nil {
@@ -67,7 +76,6 @@ func main() {
 
 	initDB()
 
-	// ۲. راه‌اندازی ربات تلگرام
 	bot, err = tgbotapi.NewBotAPI(botToken)
 	if err != nil {
 		log.Fatalf("خطا در راه‌اندازی ربات: %v", err)
@@ -87,7 +95,6 @@ func main() {
 	}
 }
 
-// ساخت جدول اعضا در صورت عدم وجود
 func initDB() {
 	query := `
 	CREATE TABLE IF NOT EXISTS members (
@@ -136,54 +143,148 @@ func handleMessage(msg *tgbotapi.Message, groqKey string) {
 		}
 	}
 
-	// پردازش متن مستقیم
+	// ۱. بررسی پیام متنی مستقیم
 	if msg.Text != "" {
-		checkTextForGossip(msg, msg.Text)
+		checkTextForGossip(msg, msg.Text, "text")
 		return
 	}
 
-	// پردازش ویس (پوشش ۲ ثانیه تا ۱۲۰ ثانیه)
+	// ۲. بررسی عکس و اسکرین‌شات چت (OCR هوشمند)
+	if msg.Photo != nil && len(msg.Photo) > 0 {
+		// اگر عکس همراه با متن (Caption) بود، ابتدا کپشن بررسی شود
+		if msg.Caption != "" {
+			if checkTextForGossip(msg, msg.Caption, "caption") {
+				return
+			}
+		}
+
+		// دریافت باکیفیت‌ترین سایز تصویر
+		largestPhoto := msg.Photo[len(msg.Photo)-1]
+		fileURL, err := bot.GetFileDirectURL(largestPhoto.FileID)
+		if err != nil {
+			log.Printf("خطا در دریافت لینک عکس: %v", err)
+			return
+		}
+
+		imgBytes, err := downloadFile(fileURL)
+		if err != nil {
+			log.Printf("خطا در دانلود عکس: %v", err)
+			return
+		}
+
+		extractedText, err := extractTextFromImageGroq(imgBytes, groqKey)
+		if err != nil {
+			log.Printf("خطا در پردازش تصویر با Groq Vision: %v", err)
+			return
+		}
+
+		if strings.TrimSpace(extractedText) != "" {
+			checkTextForGossip(msg, extractedText, "image")
+		}
+		return
+	}
+
+	// ۳. بررسی ویس (پشتیبانی ۲ تا ۱۲۰ ثانیه + مهار سکوت)
 	if msg.Voice != nil {
 		duration := msg.Voice.Duration
 		if duration < 2 {
-			return // ویس‌های زیر ۲ ثانیه اغلب پیام اشتباه یا تپ هستند
+			return
 		}
 		if duration > 125 {
 			reply(msg, "⚠️ ویس بیش از حد طولانی است (حداکثر ۲ دقیقه پشتیبانی می‌شود).")
 			return
 		}
 
-		// دریافت آدرس فایل از تلگرام
 		fileURL, err := bot.GetFileDirectURL(msg.Voice.FileID)
 		if err != nil {
 			log.Printf("خطا در دریافت لینک ویس: %v", err)
 			return
 		}
 
-		// دانلود در رم
 		audioBytes, err := downloadFile(fileURL)
 		if err != nil {
 			log.Printf("خطا در دانلود ویس: %v", err)
 			return
 		}
 
-		// تبدیل ویس به متن از طریق گرواک با مهار توهم سکوت
 		transcript, isSilent, err := transcribeVoiceGroq(audioBytes, groqKey)
 		if err != nil {
 			log.Printf("خطای پردازش صوت در Groq: %v", err)
 			return
 		}
 
-		// اگر ویس سکوت یا نویز تشخیص داده شد، بدون هیچ واکنشی خارج شود
 		if isSilent || strings.TrimSpace(transcript) == "" {
 			return
 		}
 
-		checkVoiceForGossip(msg, transcript)
+		checkTextForGossip(msg, transcript, "voice")
 	}
 }
 
-// ارسال وویس به گرواک با بررسی no_speech_prob جهت ریشه‌کن کردن توهمات سکوت
+// استخراج متن فارسی عکس و اسکرین‌شات با مدل Vision
+func extractTextFromImageGroq(imgBytes []byte, apiKey string) (string, error) {
+	base64Image := base64.StdEncoding.EncodeToString(imgBytes)
+	dataURI := fmt.Sprintf("data:image/jpeg;base64,%s", base64Image)
+
+	payload := map[string]interface{}{
+		"model": "llama-3.2-11b-vision-preview",
+		"messages": []map[string]interface{}{
+			{
+				"role": "user",
+				"content": []map[string]interface{}{
+					{
+						"type": "text",
+						"text": "تمام متن‌ها، پیام‌ها و کلمات موجود در این تصویر را دقیقاً و مو به مو به زبان فارسی و انگلیسی بنویس. فقط خود متن استخراج شده را بدون هیچ مقدمه یا توضیحی برگردان.",
+					},
+					{
+						"type": "image_url",
+						"image_url": map[string]string{
+							"url": dataURI,
+						},
+					},
+				},
+			},
+		},
+		"temperature": 0.1,
+	}
+
+	jsonData, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequest("POST", "https://api.groq.com/openai/v1/chat/completions", bytes.NewBuffer(jsonData))
+	if err != nil {
+		return "", err
+	}
+
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		respBody, _ := io.ReadAll(resp.Body)
+		return "", fmt.Errorf("کد خطای Vision: %d - %s", resp.StatusCode, string(respBody))
+	}
+
+	var visionResp GroqVisionResponse
+	if err := json.NewDecoder(resp.Body).Decode(&visionResp); err != nil {
+		return "", err
+	}
+
+	if len(visionResp.Choices) > 0 {
+		return visionResp.Choices[0].Message.Content, nil
+	}
+
+	return "", nil
+}
+
+// پردازش ویس تلگرام
 func transcribeVoiceGroq(audioData []byte, apiKey string) (string, bool, error) {
 	body := &bytes.Buffer{}
 	writer := multipart.NewWriter(body)
@@ -200,8 +301,6 @@ func transcribeVoiceGroq(audioData []byte, apiKey string) (string, bool, error) 
 	_ = writer.WriteField("language", "fa")
 	_ = writer.WriteField("response_format", "verbose_json")
 	_ = writer.WriteField("temperature", "0.0")
-
-	// پرامپت خنثی فقط برای سبک محاوره و بدون نام بردن از افراد
 	_ = writer.WriteField("prompt", "مکالمه دوستانه به زبان فارسی.")
 
 	if err := writer.Close(); err != nil {
@@ -232,16 +331,13 @@ func transcribeVoiceGroq(audioData []byte, apiKey string) (string, bool, error) 
 		return "", false, err
 	}
 
-	// اعتبارسنجی سگمنت‌ها جهت حذف صدای سکوت، فوت و نویز
 	var cleanParts []string
 	isTotalSilence := true
 
 	for _, seg := range groqResp.Segments {
-		// اگر احتمال نبود گفتار بالاتر از ۵۵ درصد بود، سکوت در نظر گرفته می‌شود
 		if seg.NoSpeechProb > 0.55 {
 			continue
 		}
-		// اگر اطمینان مدل خیلی ضعیف بود یا در لوپ توهم افتاده بود
 		if seg.AvgLogprob < -1.1 || seg.CompressionRatio > 2.4 {
 			continue
 		}
@@ -260,42 +356,35 @@ func transcribeVoiceGroq(audioData []byte, apiKey string) (string, bool, error) 
 	return strings.Join(cleanParts, " "), false, nil
 }
 
-// بررسی اسامی در متن
-func checkTextForGossip(msg *tgbotapi.Message, text string) {
-	members := getMembers(msg.Chat.ID)
-	for _, m := range members {
-		// اگر گوینده خودش اسم خودش را گفت تگ نشود
-		if m.UserID == msg.From.ID {
-			continue
-		}
-
-		if ContainsName(text, m.Name) {
-			mention := fmt.Sprintf("<a href=\"tg://user?id=%d\">%s</a>", m.UserID, html.EscapeString(m.Name))
-			alert := fmt.Sprintf("👀 پشت سر %s حرف نزنید، خودش اومد!", mention)
-			reply(msg, alert)
-			break
-		}
-	}
-}
-
-// بررسی اسامی در وویس
-func checkVoiceForGossip(msg *tgbotapi.Message, transcript string) {
+// بررسی مشترک غیبت در متن، ویس و اسکرین‌شات
+func checkTextForGossip(msg *tgbotapi.Message, content string, sourceType string) bool {
 	members := getMembers(msg.Chat.ID)
 	for _, m := range members {
 		if m.UserID == msg.From.ID {
 			continue
 		}
 
-		if ContainsName(transcript, m.Name) {
+		if ContainsName(content, m.Name) {
 			mention := fmt.Sprintf("<a href=\"tg://user?id=%d\">%s</a>", m.UserID, html.EscapeString(m.Name))
-			alert := fmt.Sprintf("👀 پشت سر %s غیبت نکنید!\n\n🎙 <b>بخشی از صحبت ویس:</b>\n«%s»", mention, html.EscapeString(transcript))
+			var alert string
+
+			switch sourceType {
+			case "image":
+				alert = fmt.Sprintf("📸 پشت سر %s توی این اسکرین‌شات حرف زدید؟ خودش اومد!", mention)
+			case "voice":
+				alert = fmt.Sprintf("👀 پشت سر %s غیبت نکنید!\n\n🎙 <b>بخشی از صحبت ویس:</b>\n«%s»", mention, html.EscapeString(content))
+			default:
+				alert = fmt.Sprintf("👀 پشت سر %s حرف نزنید، خودش اومد!", mention)
+			}
+
 			reply(msg, alert)
-			break
+			return true
 		}
 	}
+	return false
 }
 
-// یکدست‌سازی رسم‌الخط و حذف کاراکترهای مزاحم
+// یکدست‌سازی متن و حذف کاراکترهای عربی/فاصله‌ها
 func NormalizePersian(text string) string {
 	replacer := strings.NewReplacer(
 		"ي", "ی",
@@ -312,11 +401,9 @@ func NormalizePersian(text string) string {
 
 	var b strings.Builder
 	for _, r := range text {
-		// حذف اعراب (فتحه، ضمه، کسره و تنوین‌ها)
 		if r >= 0x064B && r <= 0x065F {
 			continue
 		}
-		// تبدیل نشانه‌های نگارشی به فاصله
 		if unicode.IsPunct(r) || unicode.IsSymbol(r) {
 			b.WriteRune(' ')
 			continue
@@ -327,7 +414,7 @@ func NormalizePersian(text string) string {
 	return strings.Join(strings.Fields(b.String()), " ")
 }
 
-// بررسی وجود نام با تطبیق دقیق کلمات و پسوندهای عامیانه فارسی
+// تطبیق نام و در نظر گرفتن پسوند و پیشوندها
 func ContainsName(fullText, memberName string) bool {
 	normText := NormalizePersian(fullText)
 	normName := NormalizePersian(memberName)
@@ -341,28 +428,23 @@ func ContainsName(fullText, memberName string) bool {
 		return false
 	}
 
-	// نام‌های چندبخشی (مثل امیر حسین)
 	if len(nameWords) > 1 {
 		return strings.Contains(" "+normText+" ", " "+normName+" ")
 	}
 
 	target := nameWords[0]
 	words := strings.Fields(normText)
-
-	// پسوندهای متصل عامیانه در محاوره فارسی
 	suffixes := []string{"رو", "و", "شون", "ها", "تون", "مون", "ی"}
 
 	for _, w := range words {
 		if w == target {
 			return true
 		}
-		// بررسی پسوندها (مانند «علی‌رو»، «ساراشون»)
 		for _, sfx := range suffixes {
 			if strings.HasSuffix(w, sfx) && strings.TrimSuffix(w, sfx) == target {
 				return true
 			}
 		}
-		// بررسی پیشوندها (مانند «به‌علی»، «با‌سارا»)
 		if strings.HasPrefix(w, "به") && strings.TrimPrefix(w, "به") == target {
 			return true
 		}
