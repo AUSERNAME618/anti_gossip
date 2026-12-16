@@ -1,3 +1,4 @@
+
 package main
 
 import (
@@ -81,6 +82,22 @@ func main() {
 		log.Fatalf("خطا در راه‌اندازی ربات: %v", err)
 	}
 	log.Printf("ربات با نام کاربری @%s فعال شد", bot.Self.UserName)
+
+	// روشن کردن سرور ساده برای اینکه Render بفهمد ربات بالا آمده است
+	port := os.Getenv("PORT")
+	if port == "" {
+		port = "8080"
+	}
+	go func() {
+		http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("OK"))
+		})
+		log.Printf("سرور روی پورت %s روشن شد", port)
+		if err := http.ListenAndServe(":"+port, nil); err != nil {
+			log.Printf("خطا در سرور: %v", err)
+		}
+	}()
 
 	u := tgbotapi.NewUpdate(0)
 	u.Timeout = 60
